@@ -580,6 +580,8 @@ struct syna_tcm_hcd {
 	bool in_suspending;
 	bool in_suspend;
 	bool irq_enabled;
+	bool irq_requested;
+	bool irq_stopping;
 	bool in_hdl_mode;
 	bool is_detected;
 	bool wakeup_gesture_enabled;
@@ -665,6 +667,7 @@ struct syna_tcm_hcd {
 			unsigned int *length);
 	int (*read_flash_data)(enum flash_area area, bool run_app_firmware,
 			struct syna_tcm_buffer *output);
+	struct module *lockdown_owner;
 	int (*syna_tcm_lockdown_info)(void);
 	void (*report_touch)(void);
 	void (*update_watchdog)(struct syna_tcm_hcd *tcm_hcd, bool en);

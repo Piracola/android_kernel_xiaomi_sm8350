@@ -1052,10 +1052,9 @@ int syna_tcm_add_module(struct syna_tcm_module_cb *mod_cb, bool insert)
 	}
 
 exit:
-	mutex_unlock(&mod_pool.mutex);
-
 	if (mod_pool.queue_work)
 		queue_work(mod_pool.workqueue, &mod_pool.work);
+	mutex_unlock(&mod_pool.mutex);
 
 	return 0;
 }
@@ -2348,9 +2347,12 @@ static int syna_tcm_enable_irq(struct syna_tcm_hcd *tcm_hcd, bool en, bool ns)
 {
 	int retval;
 	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
-	static bool irq_freed = true;
 
 	mutex_lock(&tcm_hcd->irq_en_mutex);
+	if (tcm_hcd->irq_stopping) {
+		retval = -ENODEV;
+		goto exit;
+	}
 
 	if (en) {
 		if (tcm_hcd->irq_enabled) {
@@ -2367,13 +2369,17 @@ static int syna_tcm_enable_irq(struct syna_tcm_hcd *tcm_hcd, bool en, bool ns)
 			goto queue_polling_work;
 		}
 
-		if (irq_freed) {
+		if (!tcm_hcd->irq_requested) {
 			retval = request_threaded_irq(tcm_hcd->irq, NULL,
 					syna_tcm_isr, bdata->irq_flags,
 					PLATFORM_DRIVER_NAME, tcm_hcd);
 			if (retval < 0) {
 				LOGE(tcm_hcd->pdev->dev.parent,
 						"Failed to create interrupt thread\n");
+				if (retval == -EPROBE_DEFER)
+					goto exit;
+			} else {
+				tcm_hcd->irq_requested = true;
 			}
 		} else {
 			enable_irq(tcm_hcd->irq);
@@ -2403,14 +2409,14 @@ queue_polling_work:
 			goto exit;
 		}
 
-		if (bdata->irq_gpio >= 0) {
+		if (tcm_hcd->irq_requested) {
 			if (ns) {
 				disable_irq_nosync(tcm_hcd->irq);
 			} else {
 				disable_irq(tcm_hcd->irq);
 				free_irq(tcm_hcd->irq, tcm_hcd);
+				tcm_hcd->irq_requested = false;
 			}
-			irq_freed = !ns;
 		}
 
 		if (ns) {
@@ -2432,6 +2438,24 @@ exit:
 	mutex_unlock(&tcm_hcd->irq_en_mutex);
 
 	return retval;
+}
+
+/* A masked IRQ is still owned. Drain its handler before freeing touch state. */
+static void syna_tcm_stop_irq(struct syna_tcm_hcd *tcm_hcd)
+{
+	bool requested;
+
+	mutex_lock(&tcm_hcd->irq_en_mutex);
+	tcm_hcd->irq_stopping = true;
+	requested = tcm_hcd->irq_requested;
+	tcm_hcd->irq_requested = false;
+	tcm_hcd->irq_enabled = false;
+	tcm_hcd->do_polling = false;
+	mutex_unlock(&tcm_hcd->irq_en_mutex);
+
+	if (requested)
+		free_irq(tcm_hcd->irq, tcm_hcd);
+	cancel_delayed_work_sync(&tcm_hcd->polling_work);
 }
 
 static int syna_tcm_set_gpio(struct syna_tcm_hcd *tcm_hcd, int gpio,
@@ -5580,6 +5604,29 @@ static const struct file_operations syna_tcm_fw_version_ops = {
 	.read = syna_tcm_fw_version_read,
 };
 
+/* Module callbacks are published under mod_pool.mutex. Never hold that
+ * mutex while waiting for a hardware reply from the touch controller.
+ */
+static int syna_tcm_get_panel_info(struct syna_tcm_hcd *tcm_hcd)
+{
+	struct module *owner;
+	int (*read_info)(void);
+	int ret;
+
+	mutex_lock(&mod_pool.mutex);
+	owner = tcm_hcd->lockdown_owner;
+	read_info = tcm_hcd->syna_tcm_lockdown_info;
+	if (!read_info || !try_module_get(owner)) {
+		mutex_unlock(&mod_pool.mutex);
+		return -ENODEV;
+	}
+	mutex_unlock(&mod_pool.mutex);
+
+	ret = read_info();
+	module_put(owner);
+	return ret;
+}
+
 static ssize_t syna_tcm_lockdown_info_read(struct file *file, char __user *buf,
 				      size_t count, loff_t *pos)
 {
@@ -5587,11 +5634,12 @@ static ssize_t syna_tcm_lockdown_info_read(struct file *file, char __user *buf,
 	char tmp[64];
 	int cnt, ret;
 
-	if (!count || !tcm_hcd || tcm_hcd->in_suspend ||
-	    !tcm_hcd->syna_tcm_lockdown_info)
+	if (!count || !tcm_hcd || tcm_hcd->in_suspend)
 		return 0;
 
-	ret = tcm_hcd->syna_tcm_lockdown_info();
+	ret = syna_tcm_get_panel_info(tcm_hcd);
+	if (ret == -ENODEV)
+		return 0;
 	if (ret) {
 		LOGE(tcm_hcd->pdev->dev.parent, "get lockdown info error\n");
 		return 0;
@@ -5801,9 +5849,8 @@ static u8 syna_tcm_panel_vendor_read(void)
 	if (tcm_hcd->in_suspend)
 		return 0;
 
-	if (tp_probe_success &&
-			tcm_hcd->syna_tcm_lockdown_info != NULL) {
-		ret = tcm_hcd->syna_tcm_lockdown_info();
+	if (tp_probe_success) {
+		ret = syna_tcm_get_panel_info(tcm_hcd);
 		if (ret) {
 			LOGE(tcm_hcd->pdev->dev.parent,
 				"%s: get lockdown info error\n", __func__);
@@ -5826,9 +5873,8 @@ static u8 syna_tcm_panel_color_read(void)
 	if (tcm_hcd->in_suspend)
 		return 0;
 
-	if (tp_probe_success &&
-			tcm_hcd->syna_tcm_lockdown_info != NULL) {
-		ret = tcm_hcd->syna_tcm_lockdown_info();
+	if (tp_probe_success) {
+		ret = syna_tcm_get_panel_info(tcm_hcd);
 		if (ret) {
 			LOGE(tcm_hcd->pdev->dev.parent,
 				"%s: get lockdown info error\n", __func__);
@@ -5851,9 +5897,8 @@ static u8 syna_tcm_panel_display_read(void)
 	if (tcm_hcd->in_suspend)
 		return 0;
 
-	if (tp_probe_success &&
-			tcm_hcd->syna_tcm_lockdown_info != NULL) {
-		ret = tcm_hcd->syna_tcm_lockdown_info();
+	if (tp_probe_success) {
+		ret = syna_tcm_get_panel_info(tcm_hcd);
 		if (ret) {
 			LOGE(tcm_hcd->pdev->dev.parent,
 				"%s: get lockdown info error\n", __func__);
@@ -5873,7 +5918,7 @@ static char syna_tcm_touch_vendor_read(void)
 
 static int syna_tcm_probe(struct platform_device *pdev)
 {
-	int retval;
+	int irq, retval;
 	int idx;
 	struct syna_tcm_hcd *tcm_hcd;
 	const struct syna_tcm_board_data *bdata;
@@ -5893,6 +5938,13 @@ static int syna_tcm_probe(struct platform_device *pdev)
 		LOGE(&pdev->dev,
 				"Board data not found\n");
 		return -ENODEV;
+	}
+
+	irq = bdata->irq_gpio;
+	if (irq >= 0) {
+		irq = gpio_to_irq(irq);
+		if (irq < 0)
+			return irq;
 	}
 
 	tcm_hcd = kzalloc(sizeof(*tcm_hcd), GFP_KERNEL);
@@ -5938,10 +5990,7 @@ static int syna_tcm_probe(struct platform_device *pdev)
 	tcm_hcd->update_watchdog = syna_tcm_update_watchdog;
 #endif
 
-	if (bdata->irq_gpio >= 0)
-		tcm_hcd->irq = gpio_to_irq(bdata->irq_gpio);
-	else
-		tcm_hcd->irq = bdata->irq_gpio;
+	tcm_hcd->irq = irq;
 
 	mutex_init(&tcm_hcd->extif_mutex);
 	mutex_init(&tcm_hcd->reset_mutex);
@@ -6262,9 +6311,11 @@ prepare_modules:
 	mod_pool.workqueue =
 			create_singlethread_workqueue("syna_tcm_module");
 	INIT_WORK(&mod_pool.work, syna_tcm_module_work);
+	mutex_lock(&mod_pool.mutex);
 	mod_pool.tcm_hcd = tcm_hcd;
 	mod_pool.queue_work = true;
 	queue_work(mod_pool.workqueue, &mod_pool.work);
+	mutex_unlock(&mod_pool.mutex);
 
 	tp_probe_success = true;
 	tcm_hcd->tp_irq_debug = proc_create_data("tp_irq_debug", 0664, NULL,
@@ -6272,8 +6323,8 @@ prepare_modules:
 	return 0;
 
 err_enable_irq:
+	syna_tcm_stop_irq(tcm_hcd);
 	power_supply_unreg_notifier(&tcm_hcd->power_supply_notifier);
-	cancel_delayed_work_sync(&tcm_hcd->polling_work);
 	flush_workqueue(tcm_hcd->polling_workqueue);
 	destroy_workqueue(tcm_hcd->polling_workqueue);
 
@@ -6387,6 +6438,9 @@ static int syna_tcm_remove(struct platform_device *pdev)
 	LOGI(tcm_hcd->pdev->dev.parent, "syna_tcm_remove enter!\n");
 	tp_probe_success = false;
 	proc_remove(tcm_hcd->tp_irq_debug);
+	proc_remove(tcm_hcd->tp_lockdown_info_proc);
+	tcm_hcd->tp_lockdown_info_proc = NULL;
+	syna_tcm_stop_irq(tcm_hcd);
 	touch_remove(tcm_hcd);
 
 	mutex_lock(&mod_pool.mutex);
@@ -6404,18 +6458,10 @@ static int syna_tcm_remove(struct platform_device *pdev)
 	}
 
 	mod_pool.queue_work = false;
+	mutex_unlock(&mod_pool.mutex);
 	cancel_work_sync(&mod_pool.work);
-	flush_workqueue(mod_pool.workqueue);
 	destroy_workqueue(mod_pool.workqueue);
 
-	mutex_unlock(&mod_pool.mutex);
-
-	if (tcm_hcd->irq_enabled && bdata->irq_gpio >= 0) {
-		disable_irq(tcm_hcd->irq);
-		free_irq(tcm_hcd->irq, tcm_hcd);
-	}
-
-	cancel_delayed_work_sync(&tcm_hcd->polling_work);
 	flush_workqueue(tcm_hcd->polling_workqueue);
 	destroy_workqueue(tcm_hcd->polling_workqueue);
 

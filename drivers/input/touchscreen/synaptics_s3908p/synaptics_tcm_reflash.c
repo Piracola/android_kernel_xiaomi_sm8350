@@ -2521,7 +2521,6 @@ static int reflash_init(struct syna_tcm_hcd *tcm_hcd)
 	}
 
 	reflash_hcd->tcm_hcd = tcm_hcd;
-	tcm_hcd->syna_tcm_lockdown_info = syna_tcm_lockdown_info;
 
 	reflash_hcd->force_update = FORCE_REFLASH;
 
@@ -2530,13 +2529,6 @@ static int reflash_init(struct syna_tcm_hcd *tcm_hcd)
 	INIT_BUFFER(reflash_hcd->out, false);
 	INIT_BUFFER(reflash_hcd->resp, false);
 	INIT_BUFFER(reflash_hcd->read, false);
-
-#ifdef STARTUP_REFLASH
-	reflash_hcd->workqueue =
-			create_singlethread_workqueue("syna_tcm_reflash");
-	INIT_WORK(&reflash_hcd->work, reflash_startup_work);
-	queue_work(reflash_hcd->workqueue, &reflash_hcd->work);
-#endif
 
 	if (ENABLE_SYS_REFLASH == false)
 		goto init_finished;
@@ -2587,6 +2579,20 @@ static int reflash_init(struct syna_tcm_hcd *tcm_hcd)
 	}
 
 init_finished:
+#ifdef STARTUP_REFLASH
+	/* Keep K9E panel metadata available without automatic updates. */
+	if (!of_device_is_compatible(tcm_hcd->pdev->dev.parent->of_node,
+				     "xiaomi,k9e-spi")) {
+		reflash_hcd->workqueue =
+			create_singlethread_workqueue("syna_tcm_reflash");
+		if (reflash_hcd->workqueue) {
+			INIT_WORK(&reflash_hcd->work, reflash_startup_work);
+			queue_work(reflash_hcd->workqueue, &reflash_hcd->work);
+		}
+	}
+#endif
+	tcm_hcd->lockdown_owner = THIS_MODULE;
+	tcm_hcd->syna_tcm_lockdown_info = syna_tcm_lockdown_info;
 	tcm_hcd->read_flash_data = reflash_read_data;
 	return 0;
 
@@ -2628,6 +2634,8 @@ static int reflash_remove(struct syna_tcm_hcd *tcm_hcd)
 	if (!reflash_hcd)
 		goto exit;
 
+	tcm_hcd->syna_tcm_lockdown_info = NULL;
+	tcm_hcd->lockdown_owner = NULL;
 	tcm_hcd->read_flash_data = NULL;
 
 	if (ENABLE_SYS_REFLASH == true) {
@@ -2648,9 +2656,10 @@ static int reflash_remove(struct syna_tcm_hcd *tcm_hcd)
 	}
 
 #ifdef STARTUP_REFLASH
-	cancel_work_sync(&reflash_hcd->work);
-	flush_workqueue(reflash_hcd->workqueue);
-	destroy_workqueue(reflash_hcd->workqueue);
+	if (reflash_hcd->workqueue) {
+		cancel_work_sync(&reflash_hcd->work);
+		destroy_workqueue(reflash_hcd->workqueue);
+	}
 #endif
 
 	kfree(reflash_hcd->image_buf);
