@@ -11,11 +11,22 @@ permissions:
 
 jobs:
   build:
-    name: zijin (lahaina QGKI, 5.4.302)
+    name: zijin 5.4.302 (${{ matrix.profile }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: modular
+            display: m
+          - profile: builtin
+            display: y
+    env:
+      PROFILE: ${{ matrix.profile }}
+      DISPLAY_LINK: ${{ matrix.display }}
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     steps:
-      - name: Checkout kernel source (fork lineage-24.0)
+      - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -56,10 +67,20 @@ jobs:
           mkdir -p "$OUT"
           cp "$SRC/arch/arm64/configs/vendor/lahaina-qgki_defconfig" "$OUT/.config"
           make -C "$SRC" O="$OUT" olddefconfig
-          for frag in vendor/debugfs.config vendor/xiaomi_QGKI.config vendor/zijin_QGKI.config; do
+          fragments=(vendor/debugfs.config vendor/xiaomi_QGKI.config vendor/zijin_QGKI.config)
+          if [[ $PROFILE == builtin ]]; then
+            fragments+=(vendor/zijin_builtin.config)
+          fi
+          for frag in "${fragments[@]}"; do
             echo "=== merging $frag ==="
             ( cd "$OUT" && "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$SRC/arch/arm64/configs/$frag" )
             make -C "$SRC" O="$OUT" olddefconfig
+          done
+          for opt in TOUCHSCREEN_SYNAPTICS_TCM_S3908P{,_SPI,_CORE} TOUCHSCREEN_XIAOMI_TOUCHFEATURE FINGERPRINT_GOODIX_FOD; do
+            grep -Fx "CONFIG_${opt}=$DISPLAY_LINK" "$OUT/.config"
+          done
+          for opt in BQ_FG_1S BQ_FUEL_GAUGE CNSS_QCA6750; do
+            grep -Fx "CONFIG_${opt}=y" "$OUT/.config"
           done
           echo "=== key config ==="
           grep -E 'CONFIG_LOCALVERSION=|CONFIG_FINGERPRINT_GOODIX_FOD|CONFIG_INPUT_AW862XX_HAPTIC|CONFIG_PINCTRL_SM7325|CONFIG_BQ2597X|CONFIG_BQ_FUEL_GAUGE|CONFIG_MIUS_PROXIMITY|CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_S3908P=|CONFIG_TOUCHSCREEN_GOODIX_BRL_9916|CONFIG_CNSS_QCA6750|CONFIG_LTO_CLANG=|CONFIG_CFI_CLANG=' "$OUT/.config" || true
@@ -71,7 +92,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu-
           export TARGET_PRODUCT=zijin TARGET_BOARD_PLATFORM=lahaina
           SRC="$GITHUB_WORKSPACE"
-          make -C "$SRC" O="$SRC/out" -j"$(nproc)" Image 2>&1 | tee "$SRC/build-image.log"
+          make -C "$SRC" O="$SRC/out" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" -j"$(nproc)" Image 2>&1 | tee "$SRC/build-image.log"
           ls -lh "$SRC/out/arch/arm64/boot/Image"
 
       - name: Build DTBs and DTBO overlays
@@ -81,7 +102,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu-
           export TARGET_PRODUCT=zijin TARGET_BOARD_PLATFORM=lahaina
           SRC="$GITHUB_WORKSPACE"
-          make -C "$SRC" O="$SRC/out" -j"$(nproc)" dtbs 2>&1 | tee "$SRC/build-dtbs.log"
+          make -C "$SRC" O="$SRC/out" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" -j"$(nproc)" dtbs 2>&1 | tee "$SRC/build-dtbs.log"
 
       - name: Build kernel modules
         run: |
@@ -90,7 +111,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu-
           export TARGET_PRODUCT=zijin TARGET_BOARD_PLATFORM=lahaina
           SRC="$GITHUB_WORKSPACE"
-          make -C "$SRC" O="$SRC/out" -j"$(nproc)" modules 2>&1 | tee "$SRC/build-modules.log"
+          make -C "$SRC" O="$SRC/out" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" -j"$(nproc)" modules 2>&1 | tee "$SRC/build-modules.log"
 
       - name: Stage modules and collect artifacts
         run: |
@@ -101,12 +122,43 @@ jobs:
           SRC="$GITHUB_WORKSPACE"
           OUT="$SRC/out"
           mkdir -p "$SRC/dist" "$SRC/modules_stage"
-          make -C "$SRC" O="$OUT" INSTALL_MOD_PATH="$SRC/modules_stage" INSTALL_MOD_STRIP=1 modules_install 2>&1 | tee "$SRC/modules-install.log"
+          make -C "$SRC" O="$OUT" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" INSTALL_MOD_PATH="$SRC/modules_stage" INSTALL_MOD_STRIP=1 modules_install 2>&1 | tee "$SRC/modules-install.log"
           cp "$OUT/arch/arm64/boot/Image" "$SRC/dist/Image"
           cp "$OUT/System.map" "$SRC/dist/System.map"
           cp "$OUT/.config" "$SRC/dist/zijin.config"
           cp "$OUT/include/config/kernel.release" "$SRC/dist/kernel.release"
-          strings "$OUT/arch/arm64/boot/Image" | grep -m1 '^Linux version' > "$SRC/dist/linux-version.txt"
+          cp "$OUT/Module.symvers" "$OUT/modules.builtin" "$SRC/dist/"
+          strings "$OUT/arch/arm64/boot/Image" | grep -F "Linux version $(cat "$SRC/dist/kernel.release") " > "$SRC/dist/linux-version.txt"
+          dt="$OUT/arch/arm64/boot/dts/vendor/qcom"
+          cp "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" "$SRC/dist/"
+          dtc -q -I dtb -O dts "$dt/zijin-sm7325-overlay.dtbo" -o "$OUT/zijin.dts"
+          grep -F 'compatible = "xiaomi,k9e-spi";' "$OUT/zijin.dts"
+          if grep -Fq 'compatible = "xiaomi,ts-spi";' "$OUT/zijin.dts"; then exit 1; fi
+
+          # Inspect the staged ARM64 modules without loading anything.
+          modules=(msm_drm xiaomi_touch synaptics_tcm_spi synaptics_tcm_core_module goodix_fod)
+          for module in "${modules[@]}"; do
+            path=$(find "$SRC/modules_stage" -name "$module.ko" -type f)
+            if [[ $PROFILE == builtin ]]; then
+              test -z "$path"
+              grep -F "/$module.ko" "$OUT/modules.builtin"
+            else
+              test -f "$path"
+              modinfo -F vermagic "$path" | grep -F "$(cat "$SRC/dist/kernel.release") "
+            fi
+          done
+          if [[ $PROFILE == modular ]]; then
+            modinfo -F alias "$(find "$SRC/modules_stage" -name synaptics_tcm_spi.ko)" > "$OUT/spi.aliases"
+            for alias in 'spi:k9e-spi' 'spi:synaptics_tcm_spi' 'of:N*T*Cxiaomi,k9e-spi' 'of:N*T*Csynaptics,tcm-spi'; do
+              grep -Fx "$alias" "$OUT/spi.aliases"
+            done
+            modinfo -F depends "$(find "$SRC/modules_stage" -name synaptics_tcm_core_module.ko)" | tr ',' '\n' > "$OUT/core.deps"
+            for dep in synaptics_tcm_spi xiaomi_touch msm_drm; do
+              grep -Fx "$dep" "$OUT/core.deps"
+            done
+          else
+            grep -aFq 'xiaomi,k9e-spi' "$SRC/dist/Image"
+          fi
           echo "=== kernel.release ==="
           cat "$SRC/dist/kernel.release"
           echo "=== Linux version in Image ==="
@@ -118,17 +170,23 @@ jobs:
           echo "=== ko count: $KO_COUNT ==="
           tar -czf "$SRC/dist/modules.tar.gz" -C "$SRC/modules_stage" .
           find "$OUT/arch/arm64/boot/dts/vendor/qcom" -maxdepth 1 \( -name 'yupik.dtb' -o -name 'zijin-*' \) -printf '%f %s\n' | sort > "$SRC/dist/dts-files.txt" || true
-          ( cd "$SRC/dist" && sha256sum Image modules.tar.gz System.map > SHA256SUMS )
+          echo "profile=$PROFILE" >> "$SRC/dist/summary.txt"
+          echo "commit=$GITHUB_SHA" >> "$SRC/dist/summary.txt"
+          ( cd "$SRC/dist" && sha256sum * > SHA256SUMS )
           ls -lh "$SRC/dist"
           df -h
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zijin-kernel-5.4.302
+          name: zijin-kernel-5.4.302-${{ matrix.profile }}
           path: |
             dist/Image
             dist/System.map
+            dist/Module.symvers
+            dist/modules.builtin
+            dist/yupik.dtb
+            dist/zijin-sm7325-overlay.dtbo
             dist/modules.tar.gz
             dist/zijin.config
             dist/kernel.release
