@@ -5370,23 +5370,23 @@ static int syna_tcm_sensor_detection(struct syna_tcm_hcd *tcm_hcd)
 static ssize_t tp_irq_debug_write(struct file *file, const char __user *buf,
 				size_t count, loff_t *pos)
 {
-	int retval = 0;
-	char tmp[1];
+	struct syna_tcm_hcd *tcm_hcd = PDE_DATA(file_inode(file));
+	bool disable;
 	int ret;
 
-	if (copy_from_user(tmp, buf, 1)) {
-		pr_err("%s: copy_from_user data fail\n", __func__);
-		retval = -EFAULT;
-	}
-	ret = (int)&tmp;
-	pr_err("%s: ret = %d\n", __func__, ret);
-	if(ret)
-		disable_irq(gloab_tcm_hcd->irq);
-	else
-		enable_irq(gloab_tcm_hcd->irq);
+	if (!count)
+		return 0;
+	ret = kstrtobool_from_user(buf, count, &disable);
+	if (ret)
+		return ret;
+	if (tcm_hcd->in_suspend)
+		return -EBUSY;
 
-	return retval;
+	ret = tcm_hcd->enable_irq(tcm_hcd, !disable, true);
+	if (ret < 0)
+		return ret;
 
+	return count;
 }
 
 static const struct file_operations tp_irq_debug_ops = {
@@ -5583,45 +5583,28 @@ static const struct file_operations syna_tcm_fw_version_ops = {
 static ssize_t syna_tcm_lockdown_info_read(struct file *file, char __user *buf,
 				      size_t count, loff_t *pos)
 {
-	int cnt = 0, ret = 0;
-	char tmp[TP_INFO_MAX_LENGTH];
 	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+	char tmp[64];
+	int cnt, ret;
 
-	if (!tcm_hcd)
-		return 0;
-
-	if (tcm_hcd->in_suspend)
-		return 0;
-
-	if (*pos != 0)
-		return 0;
-
-	memset(tmp, 0, TP_INFO_MAX_LENGTH);
-
-	if (!tcm_hcd->syna_tcm_lockdown_info)
+	if (!count || !tcm_hcd || tcm_hcd->in_suspend ||
+	    !tcm_hcd->syna_tcm_lockdown_info)
 		return 0;
 
 	ret = tcm_hcd->syna_tcm_lockdown_info();
 	if (ret) {
 		LOGE(tcm_hcd->pdev->dev.parent, "get lockdown info error\n");
-		goto out;
+		return 0;
 	}
 
-	cnt =
-		snprintf(tmp, PAGE_SIZE,
-			 "OEM_INFO: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-			 tcm_hcd->lockdown_info[0], tcm_hcd->lockdown_info[1],
-			 tcm_hcd->lockdown_info[2], tcm_hcd->lockdown_info[3],
-			 tcm_hcd->lockdown_info[4], tcm_hcd->lockdown_info[5],
-			 tcm_hcd->lockdown_info[6], tcm_hcd->lockdown_info[7]);
-	ret = copy_to_user(buf, tmp, cnt);
+	cnt = scnprintf(tmp, sizeof(tmp),
+			"OEM_INFO: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
+			tcm_hcd->lockdown_info[0], tcm_hcd->lockdown_info[1],
+			tcm_hcd->lockdown_info[2], tcm_hcd->lockdown_info[3],
+			tcm_hcd->lockdown_info[4], tcm_hcd->lockdown_info[5],
+			tcm_hcd->lockdown_info[6], tcm_hcd->lockdown_info[7]);
 
-out:
-	*pos += cnt;
-	if (ret != 0)
-		return 0;
-	else
-		return cnt;
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 }
 
 static const struct file_operations syna_tcm_lockdown_info_ops = {
@@ -6093,9 +6076,6 @@ static int syna_tcm_probe(struct platform_device *pdev)
 		}
 	}
 
-	tcm_hcd->tp_irq_debug =
-		proc_create("tp_irq_debug", 0664, NULL, &tp_irq_debug_ops);
-
 #ifdef REPORT_NOTIFIER
 	tcm_hcd->notifier_thread = kthread_run(syna_tcm_report_notifier,
 			tcm_hcd, "syna_tcm_report_notifier");
@@ -6287,6 +6267,8 @@ prepare_modules:
 	queue_work(mod_pool.workqueue, &mod_pool.work);
 
 	tp_probe_success = true;
+	tcm_hcd->tp_irq_debug = proc_create_data("tp_irq_debug", 0664, NULL,
+						&tp_irq_debug_ops, tcm_hcd);
 	return 0;
 
 err_enable_irq:
@@ -6403,6 +6385,8 @@ static int syna_tcm_remove(struct platform_device *pdev)
 	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
 
 	LOGI(tcm_hcd->pdev->dev.parent, "syna_tcm_remove enter!\n");
+	tp_probe_success = false;
+	proc_remove(tcm_hcd->tp_irq_debug);
 	touch_remove(tcm_hcd);
 
 	mutex_lock(&mod_pool.mutex);
