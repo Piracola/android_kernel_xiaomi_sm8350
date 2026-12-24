@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+config DRM_MSM_LAHAINA_TECHPACK
+	tristate "Lahaina QGKI display techpack"
+	depends on ARCH_LAHAINA && QGKI && DRM
+	default m
+	help
+	  Build the Qualcomm display techpack for Lahaina QGKI. Keep it
+	  modular unless built-in clients need the display notifier.
+
 config DRM_MSM
 	tristate "MSM DRM"
 	depends on DRM

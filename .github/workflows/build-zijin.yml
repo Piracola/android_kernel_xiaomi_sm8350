@@ -76,7 +76,7 @@ jobs:
             ( cd "$OUT" && "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$SRC/arch/arm64/configs/$frag" )
             make -C "$SRC" O="$OUT" olddefconfig
           done
-          for opt in TOUCHSCREEN_SYNAPTICS_TCM_S3908P{,_SPI,_CORE} TOUCHSCREEN_XIAOMI_TOUCHFEATURE FINGERPRINT_GOODIX_FOD; do
+          for opt in DRM_MSM_LAHAINA_TECHPACK TOUCHSCREEN_SYNAPTICS_TCM_S3908P{,_SPI,_CORE} TOUCHSCREEN_XIAOMI_TOUCHFEATURE FINGERPRINT_GOODIX_FOD; do
             grep -Fx "CONFIG_${opt}=$DISPLAY_LINK" "$OUT/.config"
           done
           for opt in BQ_FG_1S BQ_FUEL_GAUGE CNSS_QCA6750; do
@@ -92,7 +92,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu-
           export TARGET_PRODUCT=zijin TARGET_BOARD_PLATFORM=lahaina
           SRC="$GITHUB_WORKSPACE"
-          make -C "$SRC" O="$SRC/out" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" -j"$(nproc)" Image 2>&1 | tee "$SRC/build-image.log"
+          make -C "$SRC" O="$SRC/out" -j"$(nproc)" Image 2>&1 | tee "$SRC/build-image.log"
           ls -lh "$SRC/out/arch/arm64/boot/Image"
 
       - name: Build DTBs and DTBO overlays
@@ -102,7 +102,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu-
           export TARGET_PRODUCT=zijin TARGET_BOARD_PLATFORM=lahaina
           SRC="$GITHUB_WORKSPACE"
-          make -C "$SRC" O="$SRC/out" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" -j"$(nproc)" dtbs 2>&1 | tee "$SRC/build-dtbs.log"
+          make -C "$SRC" O="$SRC/out" -j"$(nproc)" dtbs 2>&1 | tee "$SRC/build-dtbs.log"
 
       - name: Build kernel modules
         run: |
@@ -111,7 +111,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu-
           export TARGET_PRODUCT=zijin TARGET_BOARD_PLATFORM=lahaina
           SRC="$GITHUB_WORKSPACE"
-          make -C "$SRC" O="$SRC/out" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" -j"$(nproc)" modules 2>&1 | tee "$SRC/build-modules.log"
+          make -C "$SRC" O="$SRC/out" -j"$(nproc)" modules 2>&1 | tee "$SRC/build-modules.log"
 
       - name: Stage modules and collect artifacts
         run: |
@@ -122,7 +122,7 @@ jobs:
           SRC="$GITHUB_WORKSPACE"
           OUT="$SRC/out"
           mkdir -p "$SRC/dist" "$SRC/modules_stage"
-          make -C "$SRC" O="$OUT" CONFIG_DISPLAY_BUILD="$DISPLAY_LINK" INSTALL_MOD_PATH="$SRC/modules_stage" INSTALL_MOD_STRIP=1 modules_install 2>&1 | tee "$SRC/modules-install.log"
+          make -C "$SRC" O="$OUT" INSTALL_MOD_PATH="$SRC/modules_stage" INSTALL_MOD_STRIP=1 modules_install 2>&1 | tee "$SRC/modules-install.log"
           cp "$OUT/arch/arm64/boot/Image" "$SRC/dist/Image"
           cp "$OUT/System.map" "$SRC/dist/System.map"
           cp "$OUT/.config" "$SRC/dist/zijin.config"
@@ -153,6 +153,7 @@ jobs:
             path=$(find "$SRC/modules_stage" -name "$module.ko" -type f)
             if [[ $PROFILE == builtin ]]; then
               test -z "$path"
+              echo "Checking built-in driver $module"
               grep -F "/$module.ko" "$OUT/modules.builtin"
             else
               test -f "$path"
@@ -170,6 +171,9 @@ jobs:
             done
           else
             grep -aFq 'xiaomi,k9e-spi' "$SRC/dist/Image"
+            for sym in mi_disp_register_client get_xiaomi_touch_class syna_tcm_bus_init; do
+              awk -v s="$sym" '$2 == s && $3 == "vmlinux" { found = 1 } END { exit !found }' "$OUT/Module.symvers"
+            done
           fi
           echo "=== kernel.release ==="
           cat "$SRC/dist/kernel.release"
@@ -187,6 +191,20 @@ jobs:
           ( cd "$SRC/dist" && sha256sum * > SHA256SUMS )
           ls -lh "$SRC/dist"
           df -h
+
+      - name: Save build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-${{ matrix.profile }}
+          path: |
+            out/modules.builtin
+            out/Module.symvers
+            out/System.map
+            build-*.log
+            modules-install.log
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
