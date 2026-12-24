@@ -132,7 +132,19 @@ jobs:
           dt="$OUT/arch/arm64/boot/dts/vendor/qcom"
           cp "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" "$SRC/dist/"
           dtc -q -I dtb -O dts "$dt/zijin-sm7325-overlay.dtbo" -o "$OUT/zijin.dts"
-          grep -F 'compatible = "xiaomi,k9e-spi";' "$OUT/zijin.dts"
+          overlay="$dt/zijin-sm7325-overlay.dtbo"
+          matches=0
+          for frag in $(fdtget -l "$overlay" /); do
+            node="/$frag/__overlay__/xiaomi_k9e_touch@0"
+            compatible=$(fdtget -t s "$overlay" "$node" compatible 2>/dev/null) || continue
+            test "$compatible" = xiaomi,k9e-spi
+            test "$(fdtget -t u "$overlay" "$node" spi-max-frequency)" = 5000000
+            test "$(fdtget -t u "$overlay" "$node" interrupts)" = '81 10248'
+            test "$(fdtget -t u "$overlay" "$node" synaptics,irq-gpio | cut -d' ' -f2-)" = '81 10248'
+            test "$(fdtget -t u "$overlay" "$node" synaptics,reset-gpio | cut -d' ' -f2-)" = '105 0'
+            matches=$((matches + 1))
+          done
+          test "$matches" = 1
           if grep -Fq 'compatible = "xiaomi,ts-spi";' "$OUT/zijin.dts"; then exit 1; fi
 
           # Inspect the staged ARM64 modules without loading anything.
