@@ -58,6 +58,8 @@ static int parse_dt(struct device *dev, struct syna_tcm_board_data *bdata)
 		bdata->irq_gpio = of_get_named_gpio_flags(np,
 				"synaptics,irq-gpio", 0,
 				(enum of_gpio_flags *)&bdata->irq_flags);
+		if (bdata->irq_gpio < 0)
+			return bdata->irq_gpio;
 	} else {
 		bdata->irq_gpio = -1;
 	}
@@ -84,6 +86,8 @@ static int parse_dt(struct device *dev, struct syna_tcm_board_data *bdata)
 	if (prop && prop->length) {
 		bdata->power_gpio = of_get_named_gpio_flags(np,
 				"synaptics,power-gpio", 0, NULL);
+		if (bdata->power_gpio < 0)
+			return bdata->power_gpio;
 	} else {
 		bdata->power_gpio = -1;
 	}
@@ -146,6 +150,8 @@ static int parse_dt(struct device *dev, struct syna_tcm_board_data *bdata)
 	if (prop && prop->length) {
 		bdata->reset_gpio = of_get_named_gpio_flags(np,
 				"synaptics,reset-gpio", 0, NULL);
+		if (bdata->reset_gpio < 0)
+			return bdata->reset_gpio;
 	} else {
 		bdata->reset_gpio = -1;
 	}
@@ -620,13 +626,6 @@ static int syna_tcm_spi_probe(struct spi_device *spi)
 		return -EIO;
 	}
 
-	syna_tcm_spi_device = platform_device_alloc(PLATFORM_DRIVER_NAME, 0);
-	if (!syna_tcm_spi_device) {
-		LOGE(&spi->dev,
-				"Failed to allocate platform device\n");
-		return -ENOMEM;
-	}
-
 #ifdef CONFIG_OF
 	hw_if.bdata = devm_kzalloc(&spi->dev, sizeof(*hw_if.bdata), GFP_KERNEL);
 	if (!hw_if.bdata) {
@@ -634,7 +633,12 @@ static int syna_tcm_spi_probe(struct spi_device *spi)
 				"Failed to allocate memory for board data\n");
 		return -ENOMEM;
 	}
-	parse_dt(&spi->dev, hw_if.bdata);
+	retval = parse_dt(&spi->dev, hw_if.bdata);
+	if (retval)
+		return retval;
+	if (of_device_is_compatible(spi->dev.of_node, "xiaomi,k9e-spi") &&
+	    !gpio_is_valid(hw_if.bdata->irq_gpio))
+		return -EINVAL;
 #else
 	hw_if.bdata = spi->dev.platform_data;
 #endif
@@ -671,6 +675,13 @@ static int syna_tcm_spi_probe(struct spi_device *spi)
 		return retval;
 	}
 
+	syna_tcm_spi_device = platform_device_alloc(PLATFORM_DRIVER_NAME, 0);
+	if (!syna_tcm_spi_device) {
+		LOGE(&spi->dev,
+				"Failed to allocate platform device\n");
+		return -ENOMEM;
+	}
+
 	syna_tcm_spi_device->dev.parent = &spi->dev;
 	syna_tcm_spi_device->dev.platform_data = &hw_if;
 
@@ -678,6 +689,9 @@ static int syna_tcm_spi_probe(struct spi_device *spi)
 	if (retval < 0) {
 		LOGE(&spi->dev,
 				"Failed to add platform device\n");
+		syna_tcm_spi_device->dev.platform_data = NULL;
+		platform_device_put(syna_tcm_spi_device);
+		syna_tcm_spi_device = NULL;
 		return retval;
 	}
 
@@ -695,6 +709,7 @@ static int syna_tcm_spi_remove(struct spi_device *spi)
 
 static const struct spi_device_id syna_tcm_id_table[] = {
 	{SPI_MODULE_NAME, 0},
+	{"k9e-spi", 0},
 	{},
 };
 MODULE_DEVICE_TABLE(spi, syna_tcm_id_table);
@@ -702,6 +717,8 @@ MODULE_DEVICE_TABLE(spi, syna_tcm_id_table);
 #ifdef CONFIG_OF
 static struct of_device_id syna_tcm_of_match_table[] = {
 	{
+		.compatible = "xiaomi,k9e-spi",
+	}, {
 		.compatible = "synaptics,tcm-spi",
 	},
 	{},

@@ -6582,7 +6582,11 @@ static int __init syna_tcm_module_init(void)
 	if (retval < 0)
 		return retval;
 
-	return platform_driver_register(&syna_tcm_driver);
+	retval = platform_driver_register(&syna_tcm_driver);
+	if (retval)
+		syna_tcm_bus_exit();
+
+	return retval;
 }
 
 static void __exit syna_tcm_module_exit(void)
@@ -6594,7 +6598,8 @@ static void __exit syna_tcm_module_exit(void)
 	return;
 }
 
-module_init(syna_tcm_module_init);
+/* Let the built-in display and Xiaomi touch services register first. */
+late_initcall(syna_tcm_module_init);
 module_exit(syna_tcm_module_exit);
 
 MODULE_AUTHOR("Synaptics, Inc.");
